@@ -1,5 +1,6 @@
 import { parseBlob } from 'music-metadata';
 
+const VERSION = 3;
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -117,7 +118,11 @@ async function importMany(files) {
 }
 
 /* ---------- Player ---------- */
-const audio = $('#audio');
+// Zwei Player: Der nächste Titel startet, bevor der alte endet. So entsteht keine Stille,
+// in der iOS die App bei gesperrtem Bildschirm schlafen legt.
+const els = [$('#audio'), $('#audio2')];
+let [audio, spare] = els, spareId = null;
+try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* nicht unterstützt */ }
 let queue = [], order = [], pos = -1, shuffle = false, repeat = 'off', urls = new Map(), turn = 0, resumeAt = 0;
 const cur = () => tracks.get(queue[pos]);
 const neighbor = (d) => {
@@ -125,6 +130,7 @@ const neighbor = (d) => {
   if (p >= 0 && p < queue.length) return p;
   return repeat === 'all' && queue.length ? (p + queue.length) % queue.length : -1;
 };
+const autoNext = () => (repeat === 'one' ? pos : neighbor(1));
 async function urlFor(id) {
   if (!urls.has(id)) {
     const b = await get('files', id);
@@ -138,19 +144,38 @@ async function prime() {
   const keep = new Set([queue[pos], queue[neighbor(1)], queue[neighbor(-1)]].filter(Boolean));
   for (const [id, u] of urls) if (!keep.has(id)) { URL.revokeObjectURL(u); urls.delete(id); }
   for (const id of keep) await urlFor(id);
+  ready();
 }
-function start(url, play) {
-  audio.src = url;
-  if (play) audio.play().catch((e) => { if (e.name !== 'AbortError') toast('Titel lässt sich nicht abspielen'); });
+// Nächsten Titel im zweiten Player vorladen
+function ready() {
+  const id = queue[autoNext()], u = urls.get(id);
+  if (!spare.paused && !spare.ended) return; // spielt noch aus, danach erneut
+  if (!u) { spareId = null; return; }
+  if (spareId === id && spare.src === u) return;
+  spare.src = u; spare.load(); spareId = id;
+}
+function start(url, play, soft) {
+  const old = audio, swap = play && spareId === queue[pos] && spare.src === url;
+  if (play) resumeAt = 0;
+  if (swap) { [audio, spare] = [spare, audio]; spareId = null; } else { spare.pause(); audio.src = url; }
+  if (play) {
+    audio.play().then(() => { if (swap && !soft) old.pause(); }).catch((e) => {
+      if (e.name === 'AbortError') return;
+      if (!swap || audio === old) return toast('Titel lässt sich nicht abspielen');
+      [audio, spare] = [old, audio]; spareId = null; // zurück auf den schon freigeschalteten Player
+      audio.src = url;
+      audio.play().catch(() => toast('Titel lässt sich nicht abspielen'));
+    });
+  }
   session(); save(); paint(); prime();
 }
-function load(p, play = true) {
+function load(p, play = true, soft = false) {
   if (p < 0 || p >= queue.length) return;
   pos = p;
   const mine = ++turn, id = queue[p];
-  if (urls.has(id)) return start(urls.get(id), play);
+  if (urls.has(id)) return start(urls.get(id), play, soft);
   if (play && !audio.src) audio.load(); // schaltet Audio innerhalb des Fingertipps frei
-  urlFor(id).then((u) => { if (mine === turn) u ? start(u, play) : toast('Datei fehlt'); });
+  urlFor(id).then((u) => { if (mine === turn) u ? start(u, play, soft) : toast('Datei fehlt'); });
 }
 function mix(ids, first) {
   const a = ids.filter((i) => i !== first);
@@ -182,23 +207,34 @@ function session() {
     artwork: art ? [{ src: art, sizes: '600x600', type: 'image/jpeg' }] : [{ src: new URL('icon-512.png', location.href).href, sizes: '512x512', type: 'image/png' }],
   });
 }
-if ('mediaSession' in navigator) {
-  const h = { play: () => audio.play(), pause: () => audio.pause(), nexttrack: () => skip(1), previoustrack: () => skip(-1), seekto: (d) => { audio.currentTime = d.seekTime; } };
+// Bei jedem Start neu setzen: iOS zeigt sonst die 10-Sekunden-Knöpfe statt der Titelwahl
+function controls() {
+  if (!('mediaSession' in navigator)) return;
+  const h = { seekbackward: null, seekforward: null, play: () => audio.play(), pause: () => audio.pause(), previoustrack: () => skip(-1), nexttrack: () => skip(1), seekto: (d) => { audio.currentTime = d.seekTime; } };
   for (const k in h) try { navigator.mediaSession.setActionHandler(k, h[k]); } catch { /* nicht unterstützt */ }
 }
+controls();
 const save = () => store.set('player', { queue, order, pos, shuffle, repeat, at: resumeAt || audio.currentTime || 0 });
-audio.addEventListener('ended', () => {
-  if (repeat === 'one') { audio.currentTime = 0; audio.play(); return; }
-  if (neighbor(1) >= 0) skip(1); else paint();
-});
-audio.addEventListener('play', () => paint());
-audio.addEventListener('pause', () => { save(); paint(); });
-audio.addEventListener('loadedmetadata', () => {
+const on = (type, fn, other) => els.forEach((el) => el.addEventListener(type, () => (el === audio ? fn() : other?.())));
+const fixDur = () => { const t = cur(); if (t && !t.dur && isFinite(audio.duration)) { t.dur = audio.duration; put('tracks', t); } };
+function position() {
+  try { if (isFinite(audio.duration)) navigator.mediaSession.setPositionState({ duration: audio.duration, position: Math.min(audio.currentTime, audio.duration), playbackRate: 1 }); } catch { /* egal */ }
+}
+const state = (v) => { if ('mediaSession' in navigator) navigator.mediaSession.playbackState = v; };
+on('ended', () => { const p = autoNext(); if (p >= 0) load(p); else { state('paused'); paint(); } }, () => ready());
+on('play', () => { fixDur(); state('playing'); position(); paint(); });
+on('pause', () => { if (!audio.ended) { spare.pause(); state('paused'); } save(); paint(); }, () => ready());
+on('playing', controls);
+on('seeked', position);
+on('loadedmetadata', () => {
   if (resumeAt) { audio.currentTime = resumeAt; resumeAt = 0; }
-  const t = cur();
-  if (t && !t.dur && isFinite(audio.duration)) { t.dur = audio.duration; put('tracks', t); }
-  tick();
+  fixDur(); position(); tick();
 });
+// iOS gibt jeden Player erst nach einem Fingertipp frei
+document.addEventListener('click', () => {
+  if (audio.paused && audio.src) { resumeAt = audio.currentTime; audio.load(); }
+  if (spare.paused) spare.load();
+}, { capture: true, once: true });
 let dragging = false, lastSave = 0;
 function tick() {
   const s = $('#seek');
@@ -211,7 +247,11 @@ function tick() {
   $('#t1').textContent = '-' + time(Math.max(0, d - s.value));
   if (Date.now() - lastSave > 5000) { lastSave = Date.now(); save(); }
 }
-audio.addEventListener('timeupdate', tick);
+on('timeupdate', () => {
+  tick();
+  const left = audio.duration - audio.currentTime, p = autoNext();
+  if (!audio.paused && !dragging && audio.duration > 3 && left < 0.6 && p >= 0 && spareId === queue[p]) load(p, true, true);
+});
 
 /* ---------- Ansicht ---------- */
 let tab = 'musik', seg = store.get('seg', 'titel'), q = '', sub = null, plays = [], scroll = 0;
@@ -368,7 +408,7 @@ async function remove(id) {
   const before = queue.slice(0, pos).filter((i) => i === id).length;
   queue = queue.filter((i) => i !== id); order = order.filter((i) => i !== id); pos -= before;
   if (was) {
-    audio.pause(); audio.removeAttribute('src');
+    audio.pause(); spare.pause(); audio.removeAttribute('src');
     if (pos >= queue.length) pos = queue.length - 1;
     if (pos >= 0) load(pos, playing);
   }
@@ -503,5 +543,6 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) save(
     if (pos >= 0) { resumeAt = p.at; load(pos, false); }
   }
   render(0);
+  if (store.get('v', 0) !== VERSION) { if (tracks.size) toast(`Funkloch ist aktualisiert (Version ${VERSION})`); store.set('v', VERSION); }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 })();

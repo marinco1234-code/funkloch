@@ -1,9 +1,9 @@
 // Speichert die App selbst auf dem Gerät. Die Musik liegt getrennt in IndexedDB.
-const CACHE = 'funkloch-2';
+const CACHE = 'funkloch-3';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
@@ -20,7 +20,7 @@ self.addEventListener('fetch', (e) => {
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
     const hit = await cache.match(e.request, { ignoreSearch: true });
-    const fresh = fetch(e.request).then((r) => {
+    const fresh = fetch(e.request, { cache: 'no-cache' }).then((r) => {
       if (r.ok) cache.put(e.request, r.clone());
       return r;
     });
