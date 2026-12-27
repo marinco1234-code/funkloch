@@ -49,8 +49,8 @@ h1{font-size:32px;font-weight:800;letter-spacing:-.02em;margin:0;overflow-wrap:a
 #tabs{display:flex}
 #tabs button{flex:1;min-height:54px;color:var(--dim);font-size:12px;font-weight:600;display:grid;place-items:center;align-content:center;gap:2px}
 #tabs .on{color:var(--accent)}
-#player{position:fixed;inset:0;z-index:10;background:var(--bg);transform:translateY(100%);visibility:hidden;transition:transform .28s ease,visibility 0s .28s;overflow-y:auto;padding:calc(var(--top) + 6px) 24px calc(var(--bot) + 24px)}
-#player.open{transform:none;visibility:visible;transition:transform .28s ease}
+#player{position:fixed;inset:0;z-index:10;background:var(--bg);transform:translateY(100%);visibility:hidden;will-change:transform;transition:transform .24s cubic-bezier(.2,.8,.2,1),visibility 0s .24s;overflow-y:auto;padding:calc(var(--top) + 6px) 24px calc(var(--bot) + 24px)}
+#player.open{transform:none;visibility:visible;transition:transform .24s cubic-bezier(.2,.8,.2,1)}
 .pwrap{max-width:460px;margin:auto}
 .ptop{display:flex;justify-content:space-between;align-items:center;margin:0 -10px 10px;color:var(--dim);font-size:14px;font-weight:600}
 #player .big .cov{width:min(100%,46vh);height:auto;aspect-ratio:1;border-radius:18px;margin:0 auto 26px}
@@ -81,3 +81,5 @@ h2{font-size:17px;margin:0 0 6px}
 .bar .n{color:var(--dim);font-size:14px}
 .bar .b{display:flex;gap:10px}
 .round.main1{background:var(--accent);color:var(--ink)}
+.row .main:active,.ico:active,.round:active,.pill:active,.grid button:active,#mini .main:active,.play:active{opacity:.55}
+#view,#player,#sheet{overscroll-behavior:contain}

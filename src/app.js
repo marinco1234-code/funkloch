@@ -1,6 +1,6 @@
 import { parseBlob } from 'music-metadata';
 
-const VERSION = 3;
+const VERSION = 4;
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -53,18 +53,23 @@ const store = {
 };
 
 /* ---------- Import ---------- */
-async function shrink(blob) {
+async function shrink(blob, max = 600) {
   const url = URL.createObjectURL(blob);
   try {
     const img = new Image();
     img.src = url;
     await img.decode();
-    const f = Math.min(1, 600 / Math.max(img.width, img.height));
+    const f = Math.min(1, max / Math.max(img.width, img.height));
     const c = document.createElement('canvas');
     c.width = Math.max(1, img.width * f); c.height = Math.max(1, img.height * f);
     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
     return await new Promise((ok) => c.toBlob(ok, 'image/jpeg', 0.86));
   } catch { return null; } finally { URL.revokeObjectURL(url); }
+}
+const THUMB = 'thumb|';
+async function addThumb(ck, blob) {
+  const th = await shrink(blob, 160);
+  if (th) { await put('covers', th, THUMB + ck); covers.set(THUMB + ck, URL.createObjectURL(th)); }
 }
 const albumKey = (t) => (t.album ? `${(t.albumArtist || t.artist).toLowerCase()}|${t.album.toLowerCase()}` : '');
 const sameKey = (t) => [t.title, t.artist, t.album].join('|').toLowerCase() + '|' + t.size;
@@ -92,7 +97,7 @@ async function importFile(file, hint = {}) {
   if (covers.has(ck)) t.cover = ck;
   else if (pic) {
     const small = await shrink(new Blob([pic.data], { type: pic.format }));
-    if (small) { await put('covers', small, ck); covers.set(ck, URL.createObjectURL(small)); t.cover = ck; }
+    if (small) { await put('covers', small, ck); covers.set(ck, URL.createObjectURL(small)); t.cover = ck; await addThumb(ck, small); }
   }
   await tx(['tracks', 'files'], 'readwrite', (x) => {
     x.objectStore('files').put(new Blob([file], { type: file.type || 'audio/mpeg' }), t.id);
@@ -154,12 +159,25 @@ function ready() {
   if (spareId === id && spare.src === u) return;
   spare.src = u; spare.load(); spareId = id;
 }
+let switched = 0, userPause = false, revived = 0;
+const idle = (el) => el.paused || el.ended;
+// Alten Titel ans Ende spulen statt pausieren: iOS hält sonst auf dem Sperrbildschirm alles an
+function finish(old) {
+  if (idle(old)) return;
+  if (isFinite(old.duration)) old.currentTime = Math.max(0, old.duration - 0.05); else old.pause();
+  setTimeout(() => { if (old === spare && !idle(old)) old.pause(); }, 1500);
+}
 function start(url, play, soft) {
-  const old = audio, swap = play && spareId === queue[pos] && spare.src === url;
-  if (play) resumeAt = 0;
-  if (swap) { [audio, spare] = [spare, audio]; spareId = null; } else { spare.pause(); audio.src = url; }
+  const old = audio, running = !idle(audio);
+  const prepared = spareId === queue[pos] && spare.src === url;
+  const swap = play && idle(spare) && (prepared || running);
+  if (play) { resumeAt = 0; userPause = false; switched = Date.now(); revived = 0; }
+  if (swap) {
+    if (!prepared) spare.src = url;
+    [audio, spare] = [spare, audio]; spareId = null;
+  } else { if (!idle(spare)) spare.pause(); audio.src = url; }
   if (play) {
-    audio.play().then(() => { if (swap && !soft) old.pause(); }).catch((e) => {
+    audio.play().then(() => { if (swap && !soft && old === spare) finish(old); }).catch((e) => {
       if (e.name === 'AbortError') return;
       if (!swap || audio === old) return toast('Titel lässt sich nicht abspielen');
       [audio, spare] = [old, audio]; spareId = null; // zurück auf den schon freigeschalteten Player
@@ -169,12 +187,14 @@ function start(url, play, soft) {
   }
   session(); save(); paint(); prime();
 }
+function halt() { userPause = true; audio.pause(); }
 function load(p, play = true, soft = false) {
   if (p < 0 || p >= queue.length) return;
   pos = p;
   const mine = ++turn, id = queue[p];
   if (urls.has(id)) return start(urls.get(id), play, soft);
   if (play && !audio.src) audio.load(); // schaltet Audio innerhalb des Fingertipps frei
+  paint();
   urlFor(id).then((u) => { if (mine === turn) u ? start(u, play, soft) : toast('Datei fehlt'); });
 }
 function mix(ids, first) {
@@ -196,7 +216,7 @@ function skip(d) {
 function toggle() {
   if (!cur()) return;
   if (!audio.src) return load(pos);
-  audio.paused ? audio.play().catch(() => load(pos)) : audio.pause();
+  audio.paused ? audio.play().catch(() => load(pos)) : halt();
 }
 function session() {
   const t = cur();
@@ -210,7 +230,7 @@ function session() {
 // Bei jedem Start neu setzen: iOS zeigt sonst die 10-Sekunden-Knöpfe statt der Titelwahl
 function controls() {
   if (!('mediaSession' in navigator)) return;
-  const h = { seekbackward: null, seekforward: null, play: () => audio.play(), pause: () => audio.pause(), previoustrack: () => skip(-1), nexttrack: () => skip(1), seekto: (d) => { audio.currentTime = d.seekTime; } };
+  const h = { seekbackward: null, seekforward: null, play: () => audio.play(), pause: () => { if (Date.now() - switched > 700) halt(); }, previoustrack: () => skip(-1), nexttrack: () => skip(1), seekto: (d) => { audio.currentTime = d.seekTime; } };
   for (const k in h) try { navigator.mediaSession.setActionHandler(k, h[k]); } catch { /* nicht unterstützt */ }
 }
 controls();
@@ -221,10 +241,23 @@ function position() {
   try { if (isFinite(audio.duration)) navigator.mediaSession.setPositionState({ duration: audio.duration, position: Math.min(audio.currentTime, audio.duration), playbackRate: 1 }); } catch { /* egal */ }
 }
 const state = (v) => { if ('mediaSession' in navigator) navigator.mediaSession.playbackState = v; };
-on('ended', () => { const p = autoNext(); if (p >= 0) load(p); else { state('paused'); paint(); } }, () => ready());
+// Sperrbildschirm neu informieren. Der Umweg über 'none' ist nötig, weil iOS gleiche Werte ignoriert
+function announce() {
+  if (idle(audio)) return;
+  session(); state('none'); state('playing'); position(); paint();
+}
+let again = [];
+function announceSoon() {
+  again.forEach(clearTimeout);
+  again = [150, 600, 1500].map((ms) => setTimeout(announce, ms));
+}
+on('ended', () => { const p = autoNext(); if (p >= 0) load(p); else { state('paused'); paint(); } }, () => { ready(); announceSoon(); });
 on('play', () => { fixDur(); state('playing'); position(); paint(); });
-on('pause', () => { if (!audio.ended) { spare.pause(); state('paused'); } save(); paint(); }, () => ready());
-on('playing', controls);
+on('pause', () => {
+  // Direkt nach einem Titelwechsel nicht von iOS anhalten lassen
+  if (!audio.ended && !userPause && Date.now() - switched < 2000 && revived < 3) { revived++; audio.play().catch(() => paint()); return; }
+  if (!audio.ended) { spare.pause(); state('paused'); } save(); paint(); }, () => ready());
+on('playing', () => { controls(); announce(); announceSoon(); });
 on('seeked', position);
 on('loadedmetadata', () => {
   if (resumeAt) { audio.currentTime = resumeAt; resumeAt = 0; }
@@ -258,15 +291,27 @@ let tab = 'musik', seg = store.get('seg', 'titel'), q = '', sub = null, plays = 
 let web = { q: '', items: null, item: null, busy: false, err: '', done: {} };
 
 const hue = (s) => [...String(s)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
-function cover(t, name = t?.album || t?.title) {
-  const u = t && covers.get(t.cover);
-  if (u) return `<img class="cov" src="${u}" alt="">`;
+function cover(t, name = t?.album || t?.title, big = false) {
+  const u = t && ((!big && covers.get(THUMB + t.cover)) || covers.get(t.cover));
+  if (u) return `<img class="cov" src="${u}" alt="" decoding="async"${big ? '' : ' loading="lazy"'}>`;
   const h = 245 + (hue(name) % 75);
   return `<span class="cov" style="background:linear-gradient(140deg,hsl(${h} 50% 48%),hsl(${h - 10} 55% 20%))" aria-hidden="true"><b>${esc([...String(name || '?')][0]?.toUpperCase())}</b></span>`;
 }
 const row = (t) => `<div class="row ${cur()?.id === t.id ? 'now' : ''}" data-id="${t.id}">
   <button class="main" data-act="play" data-id="${t.id}">${cover(t)}<span class="txt"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}${t.dur ? ' · ' + time(t.dur) : ''}</span></span></button>
   ${ico('more', 'menu', 'Mehr zu ' + esc(t.title), `data-id="${t.id}"`)}</div>`;
+// Lange Listen nur so weit aufbauen, wie man scrollt
+let rest = [];
+function rows(ts, upTo = 0) {
+  const n = Math.max(40, Math.ceil(upTo / 64) + 30);
+  rest = ts.slice(n);
+  return `<div id="rows">${ts.slice(0, n).map(row).join('')}</div>`;
+}
+let want = 0;
+$('#view').addEventListener('scroll', (e) => {
+  const v = e.currentTarget;
+  if (rest.length && v.scrollHeight - v.scrollTop - v.clientHeight < 1500) $('#rows')?.insertAdjacentHTML('beforeend', rest.splice(0, 60).map(row).join(''));
+}, { passive: true });
 const hit = (t) => !q || `${t.title} ${t.artist} ${t.album}`.toLowerCase().includes(q.toLowerCase());
 const byAlbum = (a, b) => a.disc - b.disc || a.no - b.no || cmp(a.title, b.title);
 const group = (arr, key) => arr.reduce((m, t) => { const k = key(t); if (k) (m.get(k) || m.set(k, []).get(k)).push(t); return m; }, new Map());
@@ -285,14 +330,14 @@ function libBody() {
   if (!ts.length) return empty('Nichts gefunden', `Kein Titel passt zu „${esc(q)}“.`);
   if (seg === 'alben') {
     const g = [...group(ts, albumKey)].sort((a, b) => cmp(a[1][0].album, b[1][0].album));
-    return g.length ? `<div class="grid">${g.map(([k, a]) => `<button data-act="open" data-kind="album" data-key="${esc(k)}">${cover(a.find((t) => t.cover) || a[0])}<span class="t">${esc(a[0].album)}</span><span class="s">${esc(a[0].albumArtist || a[0].artist)}</span></button>`).join('')}</div>` : empty('Keine Alben', 'Deine Titel haben keine Albumangabe. Du kannst sie über das Menü am Titel ergänzen.');
+    return g.length ? `<div class="grid">${g.map(([k, a]) => `<button data-act="open" data-kind="album" data-key="${esc(k)}">${cover(a.find((t) => t.cover) || a[0], undefined, true)}<span class="t">${esc(a[0].album)}</span><span class="s">${esc(a[0].albumArtist || a[0].artist)}</span></button>`).join('')}</div>` : empty('Keine Alben', 'Deine Titel haben keine Albumangabe. Du kannst sie über das Menü am Titel ergänzen.');
   }
   if (seg === 'artists') {
     return [...group(ts, (t) => t.artist)].sort((a, b) => cmp(a[0], b[0])).map(([k, a]) => `<div class="row"><button class="main" data-act="open" data-kind="artist" data-key="${esc(k)}">${cover(a.find((t) => t.cover), k)}<span class="txt"><span class="t">${esc(k)}</span><span class="s">${count(a.length)}</span></span></button></div>`).join('');
   }
   ts.sort(seg === 'neu' ? (a, b) => b.added - a.added : (a, b) => cmp(a.title, b.title));
   plays = ts.map((t) => t.id);
-  return actions() + ts.map(row).join('');
+  return actions() + rows(ts, want);
 }
 
 function subView() {
@@ -311,8 +356,8 @@ function subView() {
   }
   plays = ts.map((t) => t.id);
   return `<button class="back" data-act="back">${icon('back')}Zurück</button>
-    <div class="hero">${cover(ts.find((t) => t.cover), name)}<div class="txt"><h1>${esc(name)}</h1><span class="note">${info}</span></div>${extra}</div>
-    ${ts.length ? actions() + ts.map(row).join('') : empty('Noch leer', 'Tippe bei einem Titel auf die drei Punkte und wähle „Zu Playlist“.')}`;
+    <div class="hero">${cover(ts.find((t) => t.cover), name, true)}<div class="txt"><h1>${esc(name)}</h1><span class="note">${info}</span></div>${extra}</div>
+    ${ts.length ? actions() + rows(ts, want) : empty('Noch leer', 'Tippe bei einem Titel auf die drei Punkte und wähle „Zu Playlist“.')}`;
 }
 
 function webView() {
@@ -335,6 +380,7 @@ function webView() {
 
 function render(top) {
   const v = $('#view'), y = v.scrollTop;
+  want = top ?? y; rest = [];
   if (tab === 'web') v.innerHTML = webView();
   else if (sub) v.innerHTML = subView() ?? v.innerHTML;
   else if (tab === 'listen') {
@@ -351,20 +397,25 @@ function render(top) {
   paint();
 }
 
-let painted = '';
+let painted = '', shown = null;
 function paint() {
   const t = cur(), on = !audio.paused && !audio.ended;
-  document.querySelectorAll('.row[data-id]').forEach((r) => r.classList.toggle('now', r.dataset.id === t?.id));
+  if (shown !== t?.id) document.querySelectorAll('#view .row.now').forEach((r) => r.classList.remove('now'));
+  if (t) document.querySelector(`#view .row[data-id="${t.id}"]`)?.classList.add('now');
+  shown = t?.id;
   $('#mini').hidden = !t;
   if (!t) { $('#player').classList.remove('open'); $('#player').inert = true; return; }
-  const next = queue.slice(pos + 1, pos + 31).map((i) => tracks.get(i)).filter(Boolean);
-  const sig = JSON.stringify([t, on, shuffle, repeat, next.map((n) => n.id)]);
-  if (sig === painted) return;
-  painted = sig;
+  const next = queue.slice(pos + 1, pos + 13).map((i) => tracks.get(i)).filter(Boolean);
+  const sig = JSON.stringify([t, shuffle, repeat, next.map((n) => n.id), covers.has(THUMB + t.cover)]);
   const pp = on ? 'pause' : 'play', pl = on ? 'Pause' : 'Abspielen';
+  if (sig === painted) { // nur Play/Pause tauschen
+    document.querySelectorAll('[data-act=toggle]').forEach((b) => { if (b.dataset.on !== pp) { b.innerHTML = icon(pp); b.setAttribute('aria-label', pl); b.dataset.on = pp; } });
+    return;
+  }
+  painted = sig;
   $('#mini').innerHTML = `<button class="main" data-act="expand" aria-label="Player öffnen">${cover(t)}<span class="txt"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}</span></span></button>${ico(pp, 'toggle', pl)}${ico('next', 'next', 'Nächster Titel')}`;
   $('#player').innerHTML = `<div class="pwrap"><div class="ptop">${ico('down', 'collapse', 'Player schließen')}<span>${esc(t.album)}</span>${ico('more', 'menu', 'Mehr', `data-id="${t.id}"`)}</div>
-    <div class="big">${cover(t)}</div>
+    <div class="big">${cover(t, undefined, true)}</div>
     <div class="ptitle"><span class="txt"><span class="t">${esc(t.title)}</span><span class="s">${esc(t.artist)}</span></span>${ico('heart', 'fav', t.fav ? 'Aus Favoriten entfernen' : 'Zu Favoriten', `data-id="${t.id}"`, t.fav ? 'on' : '')}</div>
     <input id="seek" type="range" min="0" step="0.1" value="0" aria-label="Position"><div class="times"><span id="t0"></span><span id="t1"></span></div>
     <div class="ctl">${ico('shuffle', 'shuffle', 'Zufällige Reihenfolge', `aria-pressed="${shuffle}"`, shuffle ? 'on' : 'dim')}${ico('prev', 'prev', 'Vorheriger Titel')}<button class="play" data-act="toggle" aria-label="${pl}">${icon(pp)}</button>${ico('next', 'next', 'Nächster Titel')}
@@ -403,12 +454,12 @@ async function remove(id) {
   });
   const ck = tracks.get(id).cover;
   tracks.delete(id);
-  if (ck && ![...tracks.values()].some((t) => t.cover === ck)) { URL.revokeObjectURL(covers.get(ck)); covers.delete(ck); tx('covers', 'readwrite', (x) => { x.objectStore('covers').delete(ck); }); }
+  if (ck && ![...tracks.values()].some((t) => t.cover === ck)) { for (const k of [ck, THUMB + ck]) { if (covers.has(k)) URL.revokeObjectURL(covers.get(k)); covers.delete(k); } tx('covers', 'readwrite', (x) => { x.objectStore('covers').delete(ck); x.objectStore('covers').delete(THUMB + ck); }); }
   const was = queue[pos] === id, playing = !audio.paused;
   const before = queue.slice(0, pos).filter((i) => i === id).length;
   queue = queue.filter((i) => i !== id); order = order.filter((i) => i !== id); pos -= before;
   if (was) {
-    audio.pause(); spare.pause(); audio.removeAttribute('src');
+    halt(); spare.pause(); audio.removeAttribute('src');
     if (pos >= queue.length) pos = queue.length - 1;
     if (pos >= 0) load(pos, playing);
   }
@@ -517,15 +568,21 @@ document.addEventListener('click', (e) => {
   const b = e.target.closest('[data-act]');
   if (b) act[b.dataset.act](b.dataset);
 });
+let typing;
+document.addEventListener('touchstart', () => {}, { passive: true }); // schaltet :active auf iOS ein
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'q') { q = e.target.value; $('#body').innerHTML = libBody(); }
+  if (e.target.id === 'q') {
+    q = e.target.value;
+    clearTimeout(typing);
+    typing = setTimeout(() => { want = 0; rest = []; if ($('#body')) $('#body').innerHTML = libBody(); }, 120);
+  }
   if (e.target.id === 'seek') { dragging = true; tick(); }
 });
 document.addEventListener('change', (e) => { if (e.target.id === 'seek') { audio.currentTime = +e.target.value; dragging = false; tick(); } });
 document.addEventListener('submit', (e) => { if (e.target.id === 'wf') { e.preventDefault(); const v = $('#wq').value; $('#wq').blur(); webSearch(v); } });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (!$('#sheet').hidden) closeSheet(); else openPlayer(false); } });
 $('#pick').addEventListener('change', (e) => { const f = [...e.target.files]; e.target.value = ''; if (f.length) importMany(f); });
-document.addEventListener('visibilitychange', () => { if (document.hidden) save(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) save(); else paint(); });
 
 /* ---------- Start ---------- */
 (async () => {
@@ -545,4 +602,10 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) save(
   render(0);
   if (store.get('v', 0) !== VERSION) { if (tracks.size) toast(`Funkloch ist aktualisiert (Version ${VERSION})`); store.set('v', VERSION); }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  setTimeout(async () => {
+    for (const ck of [...covers.keys()]) if (!ck.startsWith(THUMB) && !covers.has(THUMB + ck)) {
+      try { await addThumb(ck, await get('covers', ck)); } catch { break; }
+      await new Promise((ok) => setTimeout(ok, 60));
+    }
+  }, 2500);
 })();
