@@ -1,6 +1,6 @@
 import { parseBlob } from 'music-metadata';
 
-const VERSION = 5;
+const VERSION = 6;
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -145,12 +145,11 @@ async function urlFor(id) {
   return urls.get(id);
 }
 // Nachbartitel bereithalten: iOS erlaubt im Sperrbildschirm nur sofortigen Titelwechsel
-let readyT;
 async function prime() {
   const keep = new Set([queue[pos], queue[neighbor(1)], queue[neighbor(-1)]].filter(Boolean));
   for (const [id, u] of urls) if (!keep.has(id)) { URL.revokeObjectURL(u); urls.delete(id); }
   for (const id of keep) await urlFor(id);
-  clearTimeout(readyT); readyT = setTimeout(ready, 900);
+  ready();
 }
 // Nächsten Titel im zweiten Player vorladen
 function ready() {
@@ -160,6 +159,12 @@ function ready() {
   if (spareId === id && spare.src === u) return;
   spare.src = u; spare.load(); spareId = id;
 }
+const events = store.get('log', []);
+function log(what, el = audio) {
+  events.push(`${new Date().toISOString().slice(11, 23)} ${what} p${els.indexOf(el)}${el === audio ? '*' : ''} ${el.currentTime.toFixed(1)}/${(el.duration || 0).toFixed(0)} ${el.paused ? 'aus' : 'an'} ${document.hidden ? 'gesperrt' : 'offen'}`);
+  if (events.length > 120) events.splice(0, events.length - 120);
+}
+for (const ev of ['play', 'playing', 'pause', 'ended', 'waiting', 'stalled', 'error']) els.forEach((el) => el.addEventListener(ev, () => log(ev, el)));
 let switched = 0, userPause = false, revived = 0;
 const idle = (el) => el.paused || el.ended;
 // Alten Titel ans Ende spulen statt pausieren: iOS hält sonst auf dem Sperrbildschirm alles an
@@ -178,7 +183,8 @@ function start(url, play, soft) {
     [audio, spare] = [spare, audio]; spareId = null;
   } else { if (!idle(spare)) spare.pause(); audio.src = url; }
   if (play) {
-    audio.play().then(() => { if (swap && !soft && old === spare) finish(old); }).catch((e) => {
+    log(swap ? 'wechsel' : 'start'); audio.play().then(() => { if (swap && !soft && old === spare) finish(old); }).catch((e) => {
+      log('abgelehnt ' + e.name);
       if (e.name === 'AbortError') return;
       if (!swap || audio === old) return toast('Titel lässt sich nicht abspielen');
       [audio, spare] = [old, audio]; spareId = null; // zurück auf den schon freigeschalteten Player
@@ -231,7 +237,12 @@ function session() {
 // Bei jedem Start neu setzen: iOS zeigt sonst die 10-Sekunden-Knöpfe statt der Titelwahl
 function controls() {
   if (!('mediaSession' in navigator)) return;
-  const h = { seekbackward: null, seekforward: null, play: () => audio.play(), pause: () => { if (Date.now() - switched > 700) halt(); }, previoustrack: () => skip(-1), nexttrack: () => skip(1), seekto: (d) => { audio.currentTime = d.seekTime; } };
+  const h = { seekbackward: null, seekforward: null, play: () => { log('taste play'); userPause = false; audio.play().catch((e) => log('abgelehnt ' + e.name)); announceSoon(); },
+    pause: () => {
+      log('taste pause');
+      if (Date.now() - switched > 1000) halt(); else announceSoon(); // kommt direkt nach einem Wechsel von iOS selbst
+    },
+    previoustrack: () => { log('taste zurück'); skip(-1); }, nexttrack: () => { log('taste weiter'); skip(1); }, seekto: (d) => { audio.currentTime = d.seekTime; } };
   for (const k in h) try { navigator.mediaSession.setActionHandler(k, h[k]); } catch { /* nicht unterstützt */ }
 }
 controls();
@@ -250,13 +261,13 @@ function announce() {
 let again = [];
 function announceSoon() {
   again.forEach(clearTimeout);
-  again = [setTimeout(announce, 200), setTimeout(() => { if (!idle(audio)) session(); announce(); }, 1200)];
+  again = [150, 600, 1500, 3000].map((ms) => setTimeout(() => { if (!idle(audio)) session(); announce(); }, ms));
 }
 on('ended', () => { const p = autoNext(); if (p >= 0) load(p); else { state('paused'); paint(); } }, () => { ready(); announceSoon(); });
 on('play', () => { fixDur(); state('playing'); position(); paint(); });
 on('pause', () => {
   // Direkt nach einem Titelwechsel nicht von iOS anhalten lassen
-  if (!audio.ended && !userPause && Date.now() - switched < 2000 && revived < 3) { revived++; audio.play().catch(() => paint()); return; }
+  if (!audio.ended && !userPause && Date.now() - switched < 4000 && revived < 5) { revived++; log('fortgesetzt'); announceSoon(); audio.play().catch(() => paint()); return; }
   if (!audio.ended) { spare.pause(); state('paused'); } save(); paint(); }, () => ready());
 on('playing', () => { controls(); announce(); announceSoon(); });
 on('seeked', position);
@@ -363,7 +374,7 @@ function webView() {
         return `<div class="row"><span class="main"><span class="txt"><span class="t">${esc(f.title)}</span><span class="s">${s === 'lädt' ? 'Wird geladen …' : s === 'ok' ? 'In deiner Musik' : f.mb + ' MB'}</span></span></span>${s === 'ok' ? `<span class="ico on">${icon('ok')}</span>` : s === 'lädt' ? '' : ico('get', 'get', esc(f.title) + ' laden', `data-i="${i}"`)}</div>`;
       }).join('') : empty('Keine MP3s', 'Dieses Album enthält keine ladbaren Titel.')}`;
   }
-  if (!web.items) return top + `<div class="chips">${['Ambient', 'Techno', 'Hip Hop', 'Jazz', 'House', 'Rock', 'Lo-Fi', 'Drum and Bass'].map((g) => `<button data-act="genre" data-g="${g}">${g}</button>`).join('')}</div><p class="note">Kostenlos von Netlabels aus dem Internet Archive. Laden braucht WLAN, Hören nicht.</p>`;
+  if (!web.items) return top + `<div class="chips">${['Ambient', 'Techno', 'Hip Hop', 'Jazz', 'House', 'Rock', 'Lo-Fi', 'Drum and Bass'].map((g) => `<button data-act="genre" data-g="${g}">${g}</button>`).join('')}</div><p class="note">Kostenlos von Netlabels aus dem Internet Archive. Laden braucht WLAN, Hören nicht.</p><button class="link" data-act="protocol">Version ${VERSION} · Fehlerprotokoll kopieren</button>`;
   return top + (web.items.length ? web.items.map((d) => line(`data-act="witem" data-id="${esc(d.identifier)}"`, cover(null, d.title), d.title, [].concat(d.creator || 'Unbekannt').join(', '))).join('') : empty('Nichts gefunden', 'Versuch es mit einem Genre.'));
 }
 
@@ -618,6 +629,10 @@ async function grab(f, it) {
 /* ---------- Bedienung ---------- */
 function openPlayer(o) { P.full.classList.toggle('open', o); P.full.inert = !o; if (o) { paintNext(); P.full.scrollTop = 0; } tick(); }
 const act = {
+  protocol: async () => {
+    const text = `Funkloch ${VERSION}\n${events.join('\n')}`;
+    try { await navigator.clipboard.writeText(text); toast('Protokoll kopiert'); } catch { sheet(`<h2>Fehlerprotokoll</h2><pre>${esc(text)}</pre>`); }
+  },
   pick: () => $('#pick').click(),
   tab: (d) => { const same = tab === d.k && !sub; tab = d.k; sub = null; go(same ? 0 : undefined); },
   seg: (d) => { seg = d.k; store.set('seg', seg); go(); },
@@ -689,7 +704,7 @@ document.addEventListener('input', (e) => {
 document.addEventListener('submit', (e) => { if (e.target.id === 'wf') { e.preventDefault(); const v = $('#wq').value; $('#wq').blur(); webSearch(v); } });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (!$('#sheet').hidden) closeSheet(); else openPlayer(false); } });
 $('#pick').addEventListener('change', (e) => { const f = [...e.target.files]; e.target.value = ''; if (f.length) importMany(f); });
-document.addEventListener('visibilitychange', () => { if (document.hidden) save(); else paint(); });
+document.addEventListener('visibilitychange', () => { log(document.hidden ? 'gesperrt' : 'geöffnet'); store.set('log', events); if (document.hidden) save(); else paint(); });
 
 /* ---------- Start ---------- */
 (async () => {
