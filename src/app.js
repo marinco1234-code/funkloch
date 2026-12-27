@@ -1,6 +1,6 @@
 import { parseBlob } from 'music-metadata';
 
-const VERSION = 6;
+const VERSION = 7;
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -135,6 +135,7 @@ const neighbor = (d) => {
   if (p >= 0 && p < queue.length) return p;
   return repeat === 'all' && queue.length ? (p + queue.length) % queue.length : -1;
 };
+const around = (d) => (queue.length ? (pos + d + queue.length) % queue.length : -1); // von Hand geht es immer im Kreis
 const autoNext = () => (repeat === 'one' ? pos : neighbor(1));
 async function urlFor(id) {
   if (!urls.has(id)) {
@@ -146,14 +147,14 @@ async function urlFor(id) {
 }
 // Nachbartitel bereithalten: iOS erlaubt im Sperrbildschirm nur sofortigen Titelwechsel
 async function prime() {
-  const keep = new Set([queue[pos], queue[neighbor(1)], queue[neighbor(-1)]].filter(Boolean));
+  const keep = new Set([queue[pos], queue[around(1)], queue[around(-1)]].filter(Boolean));
   for (const [id, u] of urls) if (!keep.has(id)) { URL.revokeObjectURL(u); urls.delete(id); }
   for (const id of keep) await urlFor(id);
   ready();
 }
 // Nächsten Titel im zweiten Player vorladen
 function ready() {
-  const id = queue[autoNext()], u = urls.get(id);
+  const n = autoNext(), id = queue[n < 0 ? around(1) : n], u = urls.get(id);
   if (!spare.paused && !spare.ended) return; // spielt noch aus, danach erneut
   if (!u) { spareId = null; return; }
   if (spareId === id && spare.src === u) return;
@@ -217,8 +218,7 @@ function playFrom(ids, id) {
 }
 function skip(d) {
   if (d < 0 && audio.currentTime > 3) { audio.currentTime = 0; return; }
-  const p = neighbor(d);
-  if (p >= 0) load(p); else if (d < 0) audio.currentTime = 0;
+  load(around(d));
 }
 function toggle() {
   if (!cur()) return;
