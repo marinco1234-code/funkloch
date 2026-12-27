@@ -1,0 +1,7 @@
+{
+  "name": "funkloch",
+  "private": true,
+  "scripts": { "build": "esbuild src/app.js --bundle --minify --format=iife --target=safari17 --outfile=docs/app.js" },
+  "dependencies": { "music-metadata": "^13.9.0" },
+  "devDependencies": { "esbuild": "^0.28.2" }
+}
