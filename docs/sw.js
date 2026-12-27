@@ -1,5 +1,5 @@
 // Speichert die App selbst auf dem Gerät. Die Musik liegt getrennt in IndexedDB.
-const CACHE = 'funkloch-4';
+const CACHE = 'funkloch-5';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {
